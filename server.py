@@ -26,7 +26,75 @@ twikit.client.gql.Endpoint.CREATE_TWEET = 'https://x.com/i/api/graphql/l4hk8uVGv
 _INDICES_REGEX = re.compile(r"""(\(\w{1}\[(\d{1,2})\],\s*16\))+""", flags=(re.VERBOSE | re.MULTILINE))
 _TWO_STEP_CHUNK_REGEX = re.compile(r""",(\d+):["']ondemand\.s["']""", flags=(re.VERBOSE | re.MULTILINE))
 _LEGACY_CHUNK_REGEX = re.compile(r"""['|\"]ondemand\.s['|\"]:\s*['|\"]([\w]*)['|\"]""", flags=(re.VERBOSE | re.MULTILINE))
+_XWEB_ENTRY_REGEX = re.compile(r"""entryHref\s*=\s*["'](https://abs\.twimg\.com/x-web/x-web/[^"']+\.js)["']""")
+_XWEB_IMPORT_REGEX = re.compile(r"""["']\.?/?(assets/[A-Za-z0-9_.-]+\.js)["']""")
+_XWEB_TX_CHUNK_REGEX = re.compile(r"""import\(\s*[`"'](\./[A-Za-z0-9_.-]+\.js)[`"']\s*\)\.then\([^)]*default\(\)""")
 _original_get_indices = _twikit_tx.ClientTransaction.get_indices
+
+
+async def _fetch_xweb_key_byte_indices(body: str, session, headers):
+    """Dynamic lookup for X's new Vite/x-web client bundle layout."""
+    entry_match = _XWEB_ENTRY_REGEX.search(body)
+    if not entry_match:
+        return []
+    entry_url = entry_match.group(1)
+    base_url = entry_url.rsplit("/", 1)[0] + "/"
+    assets_base = base_url + "assets/"
+
+    try:
+        entry_resp = await session.request(method="GET", url=entry_url, headers=headers)
+        entry_text = str(entry_resp.text or "")
+    except Exception:
+        return []
+
+    candidate_chunks = []
+    seen = set()
+    for m in _XWEB_IMPORT_REGEX.finditer(entry_text):
+        rel = m.group(1)
+        if rel not in seen:
+            seen.add(rel)
+            candidate_chunks.append(rel)
+
+    for rel in candidate_chunks:
+        try:
+            chunk_resp = await session.request(method="GET", url=base_url + rel, headers=headers)
+            chunk_text = str(chunk_resp.text or "")
+        except Exception:
+            continue
+
+        if "x-client-transaction-id" not in chunk_text:
+            continue
+
+        # Direct match inside the chunk itself (if ever inlined)
+        direct_hits = [m.group(2) for m in _INDICES_REGEX.finditer(chunk_text)]
+        if direct_hits:
+            return direct_hits
+
+        # Locate lazy-imported transaction generator chunk (e.g. import(`./Dj_d-P6v.js`).then(e=>e.default()))
+        tx_chunk_candidates = []
+        for tx_m in _XWEB_TX_CHUNK_REGEX.finditer(chunk_text):
+            tx_rel = tx_m.group(1).lstrip("./")
+            if tx_rel not in tx_chunk_candidates:
+                tx_chunk_candidates.append(tx_rel)
+
+        # Fallback: look for any relative import near "x-client-transaction-id"
+        if not tx_chunk_candidates:
+            pos = chunk_text.find("x-client-transaction-id")
+            window = chunk_text[max(0, pos - 1200):pos + 400]
+            for wm in re.finditer(r"""import\(\s*[`"']\.\/([A-Za-z0-9_.-]+\.js)[`"']\s*\)""", window):
+                if wm.group(1) not in tx_chunk_candidates:
+                    tx_chunk_candidates.append(wm.group(1))
+
+        for tx_rel in tx_chunk_candidates:
+            try:
+                tx_resp = await session.request(method="GET", url=assets_base + tx_rel, headers=headers)
+                hits = [m.group(2) for m in _INDICES_REGEX.finditer(str(tx_resp.text or ""))]
+                if hits:
+                    return hits
+            except Exception:
+                continue
+
+    return []
 
 
 async def _patched_get_indices(self, home_page_response, session, headers):
@@ -34,24 +102,28 @@ async def _patched_get_indices(self, home_page_response, session, headers):
     response = self.validate_response(home_page_response) or self.home_page_response
     body = str(response)
 
-    # 1. 尝试新的 Webpack 2 步映射查找 (name -> chunk_idx -> chunk_hash)
-    idx_match = _TWO_STEP_CHUNK_REGEX.search(body)
-    if idx_match:
-        chunk_idx = idx_match.group(1)
-        hash_regex = re.compile(rf',{chunk_idx}:"([0-9a-f]+)"')
-        hash_match = hash_regex.search(body)
-        if hash_match:
-            on_demand_file_url = (
-                "https://abs.twimg.com/responsive-web/client-web/"
-                f"ondemand.s.{hash_match.group(1)}a.js"
-            )
-            on_demand_file_response = await session.request(
-                method="GET", url=on_demand_file_url, headers=headers
-            )
-            for item in _INDICES_REGEX.finditer(str(on_demand_file_response.text)):
-                key_byte_indices.append(item.group(2))
+    # 1. 尝试新版 X x-web (Vite) 前端动态查找 transaction chunk
+    key_byte_indices = await _fetch_xweb_key_byte_indices(body, session, headers)
 
-    # 2. 如果新格式未匹配，尝试旧版 inline 格式 (兼容与回退)
+    # 2. 尝试 Webpack 2 步映射查找 (name -> chunk_idx -> chunk_hash)
+    if not key_byte_indices:
+        idx_match = _TWO_STEP_CHUNK_REGEX.search(body)
+        if idx_match:
+            chunk_idx = idx_match.group(1)
+            hash_regex = re.compile(rf',{chunk_idx}:"([0-9a-f]+)"')
+            hash_match = hash_regex.search(body)
+            if hash_match:
+                on_demand_file_url = (
+                    "https://abs.twimg.com/responsive-web/client-web/"
+                    f"ondemand.s.{hash_match.group(1)}a.js"
+                )
+                on_demand_file_response = await session.request(
+                    method="GET", url=on_demand_file_url, headers=headers
+                )
+                for item in _INDICES_REGEX.finditer(str(on_demand_file_response.text)):
+                    key_byte_indices.append(item.group(2))
+
+    # 3. 如果以上格式均未匹配，尝试旧版 inline 格式 (兼容与回退)
     if not key_byte_indices:
         legacy_match = _LEGACY_CHUNK_REGEX.search(body)
         if legacy_match:
@@ -73,6 +145,24 @@ async def _patched_get_indices(self, home_page_response, session, headers):
 
 
 _twikit_tx.ClientTransaction.get_indices = _patched_get_indices
+
+# ---------------------------------------------------------------------------
+# Monkey Patch 1b: Filter loading-x-anim selector to <svg> elements only
+# X's new x-web HTML includes <style id="loading-x-anim-css"> and
+# <div id="loading-x-anim-svgs">, which breaks twikit's get_2d_array().
+# ---------------------------------------------------------------------------
+_original_get_frames = _twikit_tx.ClientTransaction.get_frames
+
+
+def _patched_get_frames(self, response=None):
+    response = self.validate_response(response) or self.home_page_response
+    svg_frames = response.select("svg[id^='loading-x-anim']")
+    if svg_frames:
+        return svg_frames
+    return _original_get_frames(self, response)
+
+
+_twikit_tx.ClientTransaction.get_frames = _patched_get_frames
 
 
 # ---------------------------------------------------------------------------
