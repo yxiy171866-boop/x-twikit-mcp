@@ -868,14 +868,29 @@ async def get_tweet_by_id(tweet_id: str) -> str:
                             "replies": reply_count,
                             "views": views_count,
                         }
+                        ext_media = (legacy.get("extended_entities") or {}).get("media") or (legacy.get("entities") or {}).get("media") or []
+                        media_items = []
+                        for m in ext_media:
+                            if not isinstance(m, dict):
+                                continue
+                            m_type = m.get("type") or "photo"
+                            m_url = m.get("media_url_https") or m.get("media_url") or ""
+                            alt_txt = m.get("ext_alt_text") or ""
+                            if m_url:
+                                media_items.append({
+                                    "type": m_type,
+                                    "url": m_url,
+                                    "alt": alt_txt,
+                                })
                         return _format_res(
-                            True, "get_tweet_by_id", f"成功获取推文 {tweet_id} 详情",
+                            True, "get_tweet_by_id", f"成功获取推文 {tweet_id} 详情（含 {len(media_items)} 个媒体附件）",
                             data={
                                 "tweet_id": tweet_id,
                                 "author": screen_name,
                                 "author_name": name,
                                 "created_at": _format_created_at(created_at),
                                 "text": full_text,
+                                "media": media_items,
                                 "stats": stats,
                                 "url": url
                             }
