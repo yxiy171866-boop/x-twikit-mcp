@@ -1321,6 +1321,66 @@ async def get_user_following(username: str, count: int = 20) -> str:
 # 4. Status Perception (Notifications) & Trends
 # -------------------------------------------------------------
 
+def _filter_unread_notifications(
+    cat: str,
+    raw_notifs: list,
+    items: list,
+    only_new: bool = True,
+    mark_seen: bool = True,
+    id_key: str = "id",
+) -> tuple[list, int]:
+    """Filter notifications/mentions by per-category local cursor and optionally advance it."""
+    cursor_path = Path(__file__).resolve().parent / "notifications_cursor.json"
+    cursors = {}
+    if cursor_path.exists():
+        try:
+            cursors = json.loads(cursor_path.read_text(encoding="utf-8"))
+            if not isinstance(cursors, dict):
+                cursors = {}
+        except Exception:
+            cursors = {}
+
+    last_seen_ts = int(cursors.get(cat, {}).get("timestamp_ms") or 0)
+    last_seen_ids = set(str(x) for x in (cursors.get(cat, {}).get("ids") or []))
+    all_fetched_count = len(items)
+
+    if only_new and (last_seen_ts > 0 or last_seen_ids):
+        filtered = []
+        for it in items:
+            it_id = str(it.get(id_key) or "")
+            try:
+                it_ts = int(it.get("timestamp_ms") or 0)
+            except Exception:
+                it_ts = 0
+            if it_id and it_id in last_seen_ids:
+                continue
+            if last_seen_ts > 0 and it_ts > 0 and it_ts <= last_seen_ts:
+                continue
+            filtered.append(it)
+        items = filtered
+
+    if mark_seen and all_fetched_count > 0:
+        max_ts = last_seen_ts
+        seen_ids = list(last_seen_ids)
+        for it in raw_notifs:
+            it_id = str(getattr(it, "id", "") or "")
+            if it_id and it_id not in seen_ids:
+                seen_ids.append(it_id)
+            try:
+                ts_val = int(getattr(it, "timestamp_ms", 0) or 0)
+                if ts_val > max_ts:
+                    max_ts = ts_val
+            except Exception:
+                pass
+        cursors[cat] = {"timestamp_ms": max_ts, "ids": seen_ids[-200:]}
+        try:
+            cursor_path.write_text(json.dumps(cursors, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    return items, all_fetched_count
+
+
 @mcp.tool()
 async def get_notifications(category: str = "All", count: int = 15, only_new: bool = True, mark_seen: bool = True) -> str:
     """Perceive account status & notifications (likes, new followers, mentions, replies).
@@ -1408,34 +1468,11 @@ async def get_notifications(category: str = "All", count: int = 15, only_new: bo
         except Exception:
             pass
 
-        # Local seen cursor per category so repeated polls only return new notifications
-        cursor_path = Path(__file__).resolve().parent / "notifications_cursor.json"
-        cursors = {}
-        if cursor_path.exists():
-            try:
-                cursors = json.loads(cursor_path.read_text(encoding="utf-8"))
-                if not isinstance(cursors, dict):
-                    cursors = {}
-            except Exception:
-                cursors = {}
-        last_seen_ts = int(cursors.get(cat, {}).get("timestamp_ms") or 0)
-        last_seen_ids = set(str(x) for x in (cursors.get(cat, {}).get("ids") or []))
-
-        all_fetched_count = len(items)
-        if only_new and (last_seen_ts > 0 or last_seen_ids):
-            filtered = []
-            for it in items:
-                it_id = str(it.get("id") or "")
-                try:
-                    it_ts = int(it.get("timestamp_ms") or 0)
-                except Exception:
-                    it_ts = 0
-                if it_id and it_id in last_seen_ids:
-                    continue
-                if last_seen_ts > 0 and it_ts > 0 and it_ts <= last_seen_ts:
-                    continue
-                filtered.append(it)
-            items = filtered
+        raw_slice = list(notifs)[:count]
+        items, all_fetched_count = _filter_unread_notifications(
+            cat, raw_slice, items, only_new=only_new, mark_seen=mark_seen, id_key="id"
+        )
+        if only_new:
             summary = {"likes": 0, "follows": 0, "replies": 0, "retweets": 0, "dms": summary["dms"], "other": 0}
             for it in items:
                 tname = it.get("type")
@@ -1449,25 +1486,6 @@ async def get_notifications(category: str = "All", count: int = 15, only_new: bo
                     summary["retweets"] += 1
                 else:
                     summary["other"] += 1
-
-        if mark_seen and all_fetched_count > 0:
-            max_ts = last_seen_ts
-            seen_ids = list(last_seen_ids)
-            for it in list(notifs)[:count]:
-                it_id = str(getattr(it, "id", "") or "")
-                if it_id and it_id not in seen_ids:
-                    seen_ids.append(it_id)
-                try:
-                    ts_val = int(getattr(it, "timestamp_ms", 0) or 0)
-                    if ts_val > max_ts:
-                        max_ts = ts_val
-                except Exception:
-                    pass
-            cursors[cat] = {"timestamp_ms": max_ts, "ids": seen_ids[-200:]}
-            try:
-                cursor_path.write_text(json.dumps(cursors, ensure_ascii=False, indent=2), encoding="utf-8")
-            except Exception:
-                pass
 
         label = "新通知" if only_new else "最新通知"
         if only_new and len(items) == 0:
@@ -1524,21 +1542,25 @@ async def get_trends(category: str = "trending", count: int = 20) -> str:
 
 
 @mcp.tool()
-async def get_mentions(count: int = 15) -> str:
-    """Check tweets and notifications where you were mentioned or tagged (@you).
+async def get_mentions(count: int = 15, only_new: bool = True, mark_seen: bool = True) -> str:
+    """Check NEW unread tweets and notifications where you were mentioned or tagged (@you).
 
-    Use this tool to see who mentioned/tagged you in tweets or replies.
+    By default returns only unread mentions since the last check (tracked locally).
+    Set only_new=False to inspect historical mentions including previously seen ones.
 
     Parameters:
     - count: Number of mentions to fetch (default: 15, max: 40).
+    - only_new: If True (default), filter out mentions already returned in previous checks.
+    - mark_seen: If True (default), mark fetched mentions as read.
     """
     try:
         client = get_client()
         count = max(1, min(int(count or 15), 40))
         notifs = await client.get_notifications("Mentions", count=count)
+        raw_slice = list(notifs)[:count]
         items = []
 
-        for n in list(notifs)[:count]:
+        for n in raw_slice:
             msg = getattr(n, "message", "") or ""
             u = getattr(n, "from_user", None)
             from_user_dict = None
@@ -1563,16 +1585,23 @@ async def get_mentions(count: int = 15) -> str:
 
             items.append({
                 "notification_id": getattr(n, "id", ""),
+                "timestamp_ms": getattr(n, "timestamp_ms", None),
                 "message": msg,
                 "time": _format_timestamp(getattr(n, "timestamp_ms", None)),
                 "from_user": from_user_dict,
                 "tweet": tweet_dict,
             })
 
-        summary_text = f"成功获取 {len(items)} 条被提及 (@Mentions) 记录"
+        items, all_fetched_count = _filter_unread_notifications(
+            "Mentions", raw_slice, items, only_new=only_new, mark_seen=mark_seen, id_key="notification_id"
+        )
+        if only_new and len(items) == 0:
+            summary_text = f"暂无新的未读 @Mentions（已跳过上次看过的 {all_fetched_count} 条旧提及）"
+        else:
+            summary_text = f"成功获取 {len(items)} 条未读被提及 (@Mentions) 记录"
         return _format_res(
             True, "get_mentions", summary_text,
-            data={"total": len(items), "mentions": items}
+            data={"only_new": only_new, "total": len(items), "mentions": items}
         )
     except Exception as exc:
         return _format_res(False, "get_mentions", f"获取被提及记录失败: {exc}", error=str(exc))
