@@ -1179,13 +1179,32 @@ async def get_user_tweets(username: str, count: int = 5) -> str:
         tweets_res = await user.get_tweets("Tweets", count=count)
         items = []
         for t in list(tweets_res)[:count]:
-            items.append({
+            reply_to_id = getattr(t, "in_reply_to_tweet_id", None) or getattr(t, "in_reply_to", None)
+            reply_to_user = getattr(t, "in_reply_to_screen_name", None)
+            is_reply = bool(reply_to_id or reply_to_user)
+            item = {
                 "tweet_id": str(t.id),
                 "author": username,
                 "created_at": _format_created_at(getattr(t, "created_at", "")),
+                "is_reply": is_reply,
                 "text": t.text,
                 "url": f"https://x.com/i/status/{t.id}"
-            })
+            }
+            if is_reply:
+                item["in_reply_to_tweet_id"] = str(reply_to_id or "")
+                if reply_to_user:
+                    item["in_reply_to_user"] = str(reply_to_user)
+                if reply_to_id:
+                    try:
+                        parent_t = await client.get_tweet_by_id(str(reply_to_id))
+                        if parent_t:
+                            p_user = getattr(getattr(parent_t, "user", None), "screen_name", None)
+                            if p_user:
+                                item["in_reply_to_author"] = str(p_user)
+                            item["in_reply_to_text"] = str(getattr(parent_t, "text", "") or "")
+                    except Exception:
+                        pass
+            items.append(item)
         return _format_res(
             True, "get_user_tweets", f"成功获取 @{username} 的 {len(items)} 条最新推文",
             data={"username": username, "total": len(items), "tweets": items}
@@ -1303,15 +1322,17 @@ async def get_user_following(username: str, count: int = 20) -> str:
 # -------------------------------------------------------------
 
 @mcp.tool()
-async def get_notifications(category: str = "All", count: int = 15) -> str:
+async def get_notifications(category: str = "All", count: int = 15, only_new: bool = True, mark_seen: bool = True) -> str:
     """Perceive account status & notifications (likes, new followers, mentions, replies).
 
-    Provides detailed notification items with actionable IDs (tweet_id, user_id)
-    allowing the AI to inspect or interact further.
+    By default returns only NEW notifications since the last check (tracked locally per category).
+    Set only_new=False to inspect the latest notifications including previously seen ones.
 
     Parameters:
     - category: Notification category: 'All' (default), 'Verified', or 'Mentions'.
     - count: Number of notifications to fetch (default: 15, max: 40).
+    - only_new: If True (default), filter out notifications already returned in previous checks.
+    - mark_seen: If True (default), advance the local seen cursor to the latest fetched notification.
     """
     cat = (category or "All").capitalize()
     if cat not in ("All", "Verified", "Mentions"):
@@ -1387,13 +1408,78 @@ async def get_notifications(category: str = "All", count: int = 15) -> str:
         except Exception:
             pass
 
-        summary_text = (
-            f"最新通知感知概览 (共 {len(items)} 条)："
-            f"点赞 {summary['likes']} 条 | 新粉丝 {summary['follows']} 人 | 回复 {summary['replies']} 条 | 私信 {summary['dms']} 条 | 转发 {summary['retweets']} 条"
-        )
+        # Local seen cursor per category so repeated polls only return new notifications
+        cursor_path = Path(__file__).resolve().parent / "notifications_cursor.json"
+        cursors = {}
+        if cursor_path.exists():
+            try:
+                cursors = json.loads(cursor_path.read_text(encoding="utf-8"))
+                if not isinstance(cursors, dict):
+                    cursors = {}
+            except Exception:
+                cursors = {}
+        last_seen_ts = int(cursors.get(cat, {}).get("timestamp_ms") or 0)
+        last_seen_ids = set(str(x) for x in (cursors.get(cat, {}).get("ids") or []))
+
+        all_fetched_count = len(items)
+        if only_new and (last_seen_ts > 0 or last_seen_ids):
+            filtered = []
+            for it in items:
+                it_id = str(it.get("id") or "")
+                try:
+                    it_ts = int(it.get("timestamp_ms") or 0)
+                except Exception:
+                    it_ts = 0
+                if it_id and it_id in last_seen_ids:
+                    continue
+                if last_seen_ts > 0 and it_ts > 0 and it_ts <= last_seen_ts:
+                    continue
+                filtered.append(it)
+            items = filtered
+            summary = {"likes": 0, "follows": 0, "replies": 0, "retweets": 0, "dms": summary["dms"], "other": 0}
+            for it in items:
+                tname = it.get("type")
+                if tname == "like":
+                    summary["likes"] += 1
+                elif tname == "follow":
+                    summary["follows"] += 1
+                elif tname == "reply":
+                    summary["replies"] += 1
+                elif tname == "retweet":
+                    summary["retweets"] += 1
+                else:
+                    summary["other"] += 1
+
+        if mark_seen and all_fetched_count > 0:
+            max_ts = last_seen_ts
+            seen_ids = list(last_seen_ids)
+            for it in list(notifs)[:count]:
+                it_id = str(getattr(it, "id", "") or "")
+                if it_id and it_id not in seen_ids:
+                    seen_ids.append(it_id)
+                try:
+                    ts_val = int(getattr(it, "timestamp_ms", 0) or 0)
+                    if ts_val > max_ts:
+                        max_ts = ts_val
+                except Exception:
+                    pass
+            cursors[cat] = {"timestamp_ms": max_ts, "ids": seen_ids[-200:]}
+            try:
+                cursor_path.write_text(json.dumps(cursors, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+        label = "新通知" if only_new else "最新通知"
+        if only_new and len(items) == 0:
+            summary_text = f"暂无新的未读通知（已跳过上次看过的 {all_fetched_count} 条旧通知）| 未读私信 {summary['dms']} 条"
+        else:
+            summary_text = (
+                f"{label}感知概览 (共 {len(items)} 条)："
+                f"点赞 {summary['likes']} 条 | 新粉丝 {summary['follows']} 人 | 回复 {summary['replies']} 条 | 私信 {summary['dms']} 条 | 转发 {summary['retweets']} 条"
+            )
         return _format_res(
             True, "get_notifications", summary_text,
-            data={"category": cat, "total": len(items), "summary": summary, "notifications": items}
+            data={"category": cat, "only_new": only_new, "total": len(items), "summary": summary, "notifications": items}
         )
     except Exception as exc:
         return _format_res(False, "get_notifications", f"获取通知失败: {exc}", error=str(exc))
